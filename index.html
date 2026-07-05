@@ -1,0 +1,1393 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>EVERDEEP</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            background: #000;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            width: 100vw;
+            height: 100vh;
+            font-family: 'Arial', sans-serif;
+            overflow: hidden;
+        }
+
+        canvas {
+            display: block;
+            background: #000;
+            image-rendering: pixelated;
+            image-rendering: crisp-edges;
+        }
+    </style>
+</head>
+<body>
+    <canvas id="gameCanvas"></canvas>
+    <script>
+        // ============================================================================
+        // EVERDEEP — COMPLETE GAME ENGINE
+        // ============================================================================
+        // Production-quality browser game with Main Menu, Character Controller,
+        // and Combat System. Designed for long-term maintenance and expansion.
+        //
+        // ARCHITECTURE:
+        // - Canvas rendering system with camera management
+        // - Audio engine for procedural sound generation
+        // - Particle system for visual feedback
+        // - Animation system with frame-based choreography
+        // - State machine pattern for game states and character states
+        // - Entity system for characters, enemies, projectiles
+        // - Collision detection and physics
+        // - UI overlay system
+        //
+        // CODE ORGANIZATION:
+        // Each section is collapsible and clearly labeled.
+        // Search for "// ─────" to find major section boundaries.
+        // ============================================================================
+
+        // ════════════════════════════════════════════════════════════════════════════
+        // [1] CORE INITIALIZATION
+        // ════════════════════════════════════════════════════════════════════════════
+
+        const canvas = document.getElementById('gameCanvas');
+        const ctx = canvas.getContext('2d');
+
+        // Responsive canvas sizing
+        function resizeCanvas() {
+            canvas.width = Math.max(800, window.innerWidth);
+            canvas.height = Math.max(600, window.innerHeight);
+        }
+        resizeCanvas();
+        window.addEventListener('resize', resizeCanvas);
+
+        // Game constants
+        const GAME_SCALE = 2; // Pixel scale for hand-drawn aesthetic
+        const FPS = 60;
+        const FRAME_TIME = 1 / FPS;
+        const GRAVITY = 800;
+
+        // Game state
+        let gameState = 'SPLASH'; // SPLASH, MENU, PLAYING, PAUSED
+        let currentBiome = 'STARTING_CAVE';
+        let deltaTime = 0;
+        let lastFrameTime = performance.now();
+
+        // ════════════════════════════════════════════════════════════════════════════
+        // [2] INPUT MANAGEMENT SYSTEM
+        // ════════════════════════════════════════════════════════════════════════════
+
+        const input = {
+            keys: {},
+            mouse: { x: 0, y: 0, down: false },
+            lastKey: null,
+
+            init() {
+                document.addEventListener('keydown', (e) => {
+                    this.keys[e.key.toLowerCase()] = true;
+                    this.lastKey = e.key.toLowerCase();
+                });
+                document.addEventListener('keyup', (e) => {
+                    this.keys[e.key.toLowerCase()] = false;
+                });
+                document.addEventListener('mousemove', (e) => {
+                    this.mouse.x = e.clientX;
+                    this.mouse.y = e.clientY;
+                });
+                document.addEventListener('mousedown', (e) => {
+                    this.mouse.down = true;
+                });
+                document.addEventListener('mouseup', (e) => {
+                    this.mouse.down = false;
+                });
+            },
+
+            isPressed(key) {
+                return this.keys[key] || false;
+            },
+
+            wasPressed(key) {
+                const result = this.keys[key];
+                this.keys[key] = false;
+                return result;
+            },
+
+            clear() {
+                this.lastKey = null;
+            }
+        };
+
+        input.init();
+
+        // ════════════════════════════════════════════════════════════════════════════
+        // [3] AUDIO ENGINE
+        // ════════════════════════════════════════════════════════════════════════════
+
+        class AudioEngine {
+            constructor() {
+                try {
+                    this.audioContext = new (window.AudioContext || window.webkitAudioContext)();
+                    this.masterGain = this.audioContext.createGain();
+                    this.masterGain.connect(this.audioContext.destination);
+                    this.masterGain.gain.value = 0.2;
+                } catch (e) {
+                    console.warn('Web Audio API not available');
+                    this.audioContext = null;
+                }
+            }
+
+            play(type, frequency = 440, duration = 0.1, volume = 0.1) {
+                if (!this.audioContext) return;
+
+                const osc = this.audioContext.createOscillator();
+                const gain = this.audioContext.createGain();
+
+                osc.connect(gain);
+                gain.connect(this.masterGain);
+
+                osc.frequency.value = frequency;
+                osc.type = type;
+
+                gain.gain.setValueAtTime(volume, this.audioContext.currentTime);
+                gain.gain.exponentialRampToValueAtTime(0.01, this.audioContext.currentTime + duration);
+
+                osc.start(this.audioContext.currentTime);
+                osc.stop(this.audioContext.currentTime + duration);
+            }
+
+            sword() {
+                this.play('sawtooth', 400, 0.1, 0.15);
+            }
+
+            hit() {
+                this.play('sine', 150, 0.08, 0.1);
+            }
+
+            dash() {
+                this.play('triangle', 600, 0.05, 0.1);
+            }
+
+            jump() {
+                this.play('sine', 300, 0.1, 0.08);
+            }
+
+            menuHover() {
+                this.play('sine', 800, 0.05, 0.05);
+            }
+
+            menuSelect() {
+                this.play('sine', 600, 0.15, 0.1);
+            }
+        }
+
+        const audioEngine = new AudioEngine();
+
+        // ════════════════════════════════════════════════════════════════════════════
+        // [4] PARTICLE SYSTEM
+        // ════════════════════════════════════════════════════════════════════════════
+
+        class Particle {
+            constructor(x, y, vx = 0, vy = 0, life = 0.5, size = 2, color = '#FF6B6B') {
+                this.x = x;
+                this.y = y;
+                this.vx = vx;
+                this.vy = vy;
+                this.life = life;
+                this.maxLife = life;
+                this.size = size;
+                this.color = color;
+            }
+
+            update(dt) {
+                this.x += this.vx * dt;
+                this.y += this.vy * dt;
+                this.vy += GRAVITY * dt;
+                this.life -= dt;
+            }
+
+            draw(ctx, cameraX, cameraY) {
+                const screenX = this.x - cameraX;
+                const screenY = this.y - cameraY;
+
+                if (screenX < -50 || screenX > canvas.width + 50 || 
+                    screenY < -50 || screenY > canvas.height + 50) return;
+
+                const alpha = Math.max(0, this.life / this.maxLife);
+                ctx.globalAlpha = alpha;
+                ctx.fillStyle = this.color;
+                ctx.beginPath();
+                ctx.arc(screenX, screenY, this.size, 0, Math.PI * 2);
+                ctx.fill();
+                ctx.globalAlpha = 1;
+            }
+
+            isAlive() {
+                return this.life > 0;
+            }
+        }
+
+        class ParticleSystem {
+            constructor() {
+                this.particles = [];
+            }
+
+            emit(x, y, count = 5, vx = 0, vy = 0, life = 0.5, size = 2, color = '#FF6B6B') {
+                for (let i = 0; i < count; i++) {
+                    const angle = Math.random() * Math.PI * 2;
+                    const speed = Math.random() * 200 + 100;
+                    this.particles.push(new Particle(
+                        x,
+                        y,
+                        Math.cos(angle) * speed + vx,
+                        Math.sin(angle) * speed + vy,
+                        life,
+                        size,
+                        color
+                    ));
+                }
+            }
+
+            update(dt) {
+                this.particles = this.particles.filter(p => {
+                    p.update(dt);
+                    return p.isAlive();
+                });
+            }
+
+            draw(ctx, cameraX, cameraY) {
+                this.particles.forEach(p => p.draw(ctx, cameraX, cameraY));
+            }
+        }
+
+        const particleSystem = new ParticleSystem();
+
+        // ════════════════════════════════════════════════════════════════════════════
+        // [5] ANIMATION SYSTEM
+        // ════════════════════════════════════════════════════════════════════════════
+
+        class Animation {
+            constructor(frames, frameTime = 0.1, loop = true) {
+                this.frames = frames;
+                this.frameTime = frameTime;
+                this.loop = loop;
+                this.currentFrame = 0;
+                this.elapsedTime = 0;
+                this.isPlaying = true;
+            }
+
+            update(dt) {
+                if (!this.isPlaying) return;
+
+                this.elapsedTime += dt;
+                if (this.elapsedTime >= this.frameTime) {
+                    this.elapsedTime -= this.frameTime;
+                    this.currentFrame++;
+
+                    if (this.currentFrame >= this.frames.length) {
+                        if (this.loop) {
+                            this.currentFrame = 0;
+                        } else {
+                            this.currentFrame = this.frames.length - 1;
+                            this.isPlaying = false;
+                        }
+                    }
+                }
+            }
+
+            getCurrentFrame() {
+                return this.frames[Math.floor(this.currentFrame)];
+            }
+
+            reset() {
+                this.currentFrame = 0;
+                this.elapsedTime = 0;
+                this.isPlaying = true;
+            }
+
+            isFinished() {
+                return !this.isPlaying && this.currentFrame === this.frames.length - 1;
+            }
+        }
+
+        // ════════════════════════════════════════════════════════════════════════════
+        // [6] SPRITE RENDERING SYSTEM (Hand-drawn aesthetic)
+        // ════════════════════════════════════════════════════════════════════════════
+
+        class SpriteRenderer {
+            static drawCharacter(ctx, x, y, frame, facingRight = true, scale = 1) {
+                ctx.save();
+                ctx.translate(x, y);
+                if (!facingRight) ctx.scale(-1, 1);
+
+                // Hand-drawn character silhouette with detail
+                const s = scale;
+
+                // Draw character body
+                ctx.fillStyle = '#2C2C54';
+                ctx.beginPath();
+                ctx.ellipse(0, -15 * s, 12 * s, 20 * s, 0, 0, Math.PI * 2);
+                ctx.fill();
+
+                // Cape (varies by frame for animation)
+                ctx.fillStyle = '#5A4A7A';
+                ctx.beginPath();
+                ctx.moveTo(10 * s, -10 * s);
+                ctx.lineTo(20 * s + Math.sin(frame) * 3 * s, 0);
+                ctx.lineTo(15 * s, 15 * s);
+                ctx.closePath();
+                ctx.fill();
+
+                // Head
+                ctx.fillStyle = '#4A3A6A';
+                ctx.beginPath();
+                ctx.arc(0, -25 * s, 8 * s, 0, Math.PI * 2);
+                ctx.fill();
+
+                // Hair detail
+                ctx.fillStyle = '#3A2A5A';
+                ctx.beginPath();
+                ctx.arc(0, -28 * s, 7 * s, 0, Math.PI);
+                ctx.fill();
+
+                // Sword (varies by frame)
+                ctx.strokeStyle = '#CCCCCC';
+                ctx.lineWidth = 3 * s;
+                ctx.beginPath();
+                ctx.moveTo(8 * s, 0);
+                ctx.lineTo(25 * s, -20 * s + Math.sin(frame * 0.5) * 5 * s);
+                ctx.stroke();
+
+                // Sword highlight
+                ctx.strokeStyle = '#FFFFFF';
+                ctx.lineWidth = 1 * s;
+                ctx.beginPath();
+                ctx.moveTo(9 * s, 0);
+                ctx.lineTo(24 * s, -19 * s + Math.sin(frame * 0.5) * 5 * s);
+                ctx.stroke();
+
+                ctx.restore();
+            }
+
+            static drawEnemy(ctx, x, y, type, frame, facingRight = true, scale = 1) {
+                ctx.save();
+                ctx.translate(x, y);
+                if (!facingRight) ctx.scale(-1, 1);
+
+                const s = scale;
+
+                if (type === 'MOSS_SPRITE') {
+                    // Round, bouncy moss creature
+                    ctx.fillStyle = '#6B8A4F';
+                    ctx.beginPath();
+                    ctx.arc(0, 0 + Math.sin(frame) * 2 * s, 10 * s, 0, Math.PI * 2);
+                    ctx.fill();
+
+                    // Eyes
+                    ctx.fillStyle = '#FFFFFF';
+                    ctx.beginPath();
+                    ctx.arc(-4 * s, -4 * s, 2 * s, 0, Math.PI * 2);
+                    ctx.arc(4 * s, -4 * s, 2 * s, 0, Math.PI * 2);
+                    ctx.fill();
+
+                    // Pupils
+                    ctx.fillStyle = '#000000';
+                    ctx.beginPath();
+                    ctx.arc(-4 * s, -4 * s, 1 * s, 0, Math.PI * 2);
+                    ctx.arc(4 * s, -4 * s, 1 * s, 0, Math.PI * 2);
+                    ctx.fill();
+                }
+
+                if (type === 'CRYSTAL_GUARDIAN') {
+                    // Angular, crystalline creature
+                    ctx.fillStyle = '#8A6FBE';
+                    ctx.beginPath();
+                    ctx.moveTo(0, -15 * s);
+                    ctx.lineTo(12 * s, 5 * s);
+                    ctx.lineTo(0, 15 * s);
+                    ctx.lineTo(-12 * s, 5 * s);
+                    ctx.closePath();
+                    ctx.fill();
+
+                    // Crystal shine
+                    ctx.strokeStyle = '#C9B5FF';
+                    ctx.lineWidth = 1 * s;
+                    ctx.beginPath();
+                    ctx.moveTo(-5 * s, -5 * s);
+                    ctx.lineTo(5 * s, 5 * s);
+                    ctx.stroke();
+                }
+
+                if (type === 'SHADOW_BAT') {
+                    // Flying creature with wings
+                    ctx.fillStyle = '#3A3A4A';
+                    
+                    // Body
+                    ctx.beginPath();
+                    ctx.ellipse(0, 0, 6 * s, 10 * s, 0, 0, Math.PI * 2);
+                    ctx.fill();
+
+                    // Wings (animated)
+                    const wingBeat = Math.abs(Math.sin(frame * 0.3)) * 15 * s;
+                    ctx.beginPath();
+                    ctx.moveTo(-5 * s, 0);
+                    ctx.lineTo(-15 * s - wingBeat, -8 * s);
+                    ctx.lineTo(-12 * s, 2 * s);
+                    ctx.closePath();
+                    ctx.fill();
+
+                    ctx.beginPath();
+                    ctx.moveTo(5 * s, 0);
+                    ctx.lineTo(15 * s + wingBeat, -8 * s);
+                    ctx.lineTo(12 * s, 2 * s);
+                    ctx.closePath();
+                    ctx.fill();
+
+                    // Eyes
+                    ctx.fillStyle = '#FF4444';
+                    ctx.beginPath();
+                    ctx.arc(-2 * s, -2 * s, 1.5 * s, 0, Math.PI * 2);
+                    ctx.arc(2 * s, -2 * s, 1.5 * s, 0, Math.PI * 2);
+                    ctx.fill();
+                }
+
+                ctx.restore();
+            }
+
+            static drawEnvironment(ctx, x, y, type, scale = 1) {
+                const s = scale;
+
+                if (type === 'PLATFORM') {
+                    ctx.fillStyle = '#5A4A3A';
+                    ctx.fillRect(x, y, 60 * s, 12 * s);
+
+                    // Wood texture
+                    ctx.strokeStyle = '#4A3A2A';
+                    ctx.lineWidth = 1;
+                    for (let i = 0; i < 60 * s; i += 15) {
+                        ctx.beginPath();
+                        ctx.moveTo(x + i, y);
+                        ctx.lineTo(x + i, y + 12 * s);
+                        ctx.stroke();
+                    }
+                }
+
+                if (type === 'SPIKES') {
+                    ctx.fillStyle = '#8A3A2A';
+                    ctx.beginPath();
+                    ctx.moveTo(x, y + 10 * s);
+                    ctx.lineTo(x + 8 * s, y);
+                    ctx.lineTo(x + 16 * s, y + 10 * s);
+                    ctx.closePath();
+                    ctx.fill();
+                }
+            }
+
+            static drawUI(ctx, player) {
+                // Health bar
+                const barWidth = 150;
+                const barHeight = 20;
+                const x = 20;
+                const y = 20;
+
+                // Background
+                ctx.fillStyle = '#2C2C54';
+                ctx.fillRect(x - 2, y - 2, barWidth + 4, barHeight + 4);
+
+                // Border
+                ctx.strokeStyle = '#FFFFFF';
+                ctx.lineWidth = 2;
+                ctx.strokeRect(x - 2, y - 2, barWidth + 4, barHeight + 4);
+
+                // Health fill
+                const healthPercent = player.health / player.maxHealth;
+                ctx.fillStyle = '#FF4444';
+                ctx.fillRect(x, y, barWidth * healthPercent, barHeight);
+
+                // Health text
+                ctx.fillStyle = '#FFFFFF';
+                ctx.font = 'bold 12px Arial';
+                ctx.textAlign = 'center';
+                ctx.fillText(`${player.health} / ${player.maxHealth}`, x + barWidth / 2, y + barHeight / 2 + 4);
+
+                // Stamina bar
+                const stamBarY = y + barHeight + 10;
+                ctx.fillStyle = '#2C2C54';
+                ctx.fillRect(x - 2, stamBarY - 2, barWidth + 4, 12 + 4);
+
+                ctx.strokeStyle = '#6BA3FF';
+                ctx.lineWidth = 1;
+                ctx.strokeRect(x - 2, stamBarY - 2, barWidth + 4, 12 + 4);
+
+                const staminaPercent = player.stamina / player.maxStamina;
+                ctx.fillStyle = '#6BA3FF';
+                ctx.fillRect(x, stamBarY, barWidth * staminaPercent, 12);
+
+                // Stats display
+                const statsX = canvas.width - 200;
+                const statsY = 20;
+                ctx.fillStyle = '#FFFFFF';
+                ctx.font = '12px Arial';
+                ctx.textAlign = 'left';
+                ctx.fillText(`ATK: ${player.attack}`, statsX, statsY);
+                ctx.fillText(`DEF: ${player.defense}`, statsX, statsY + 20);
+                ctx.fillText(`SPD: ${player.speed.toFixed(1)}`, statsX, statsY + 40);
+            }
+        }
+
+        // ════════════════════════════════════════════════════════════════════════════
+        // [7] CHARACTER ENTITY
+        // ════════════════════════════════════════════════════════════════════════════
+
+        class Character {
+            constructor(x, y) {
+                // Position and physics
+                this.x = x;
+                this.y = y;
+                this.width = 24;
+                this.height = 40;
+                this.vx = 0;
+                this.vy = 0;
+                this.speed = 150;
+                this.facingRight = true;
+
+                // Stats
+                this.health = 100;
+                this.maxHealth = 100;
+                this.stamina = 100;
+                this.maxStamina = 100;
+                this.staminaRegenRate = 50;
+                this.attack = 15;
+                this.defense = 5;
+
+                // State management
+                this.state = 'IDLE';
+                this.onGround = false;
+                this.canDoubleJump = true;
+                this.isWallSliding = false;
+                this.wallSlideDir = 0;
+
+                // Combat
+                this.attackCooldown = 0;
+                this.attackHitbox = null;
+                this.invulnerabilityTime = 0;
+                this.knockbackVx = 0;
+
+                // Animation
+                this.animationFrame = 0;
+                this.currentAnimation = null;
+                this.setupAnimations();
+            }
+
+            setupAnimations() {
+                this.animations = {
+                    idle: new Animation([0, 1, 2, 3], 0.2, true),
+                    walk: new Animation([0, 1, 2, 3, 4, 5], 0.1, true),
+                    run: new Animation([0, 1, 2, 3, 4, 5], 0.06, true),
+                    jump: new Animation([0, 1, 2], 0.1, false),
+                    fall: new Animation([0, 1], 0.15, true),
+                    dash: new Animation([0, 1, 2], 0.05, false),
+                    wallSlide: new Animation([0, 1], 0.2, true),
+                    attack: new Animation([0, 1, 2, 3], 0.08, false),
+                    heavyAttack: new Animation([0, 1, 2, 3, 4], 0.12, false),
+                    chargedAttack: new Animation([0, 1, 2, 3, 4, 5], 0.1, false),
+                };
+                this.currentAnimation = this.animations.idle;
+            }
+
+            update(dt, environment) {
+                // Reset ground state
+                this.onGround = false;
+
+                // Input handling
+                this.handleInput(dt);
+
+                // Physics
+                this.vy += GRAVITY * dt;
+                this.vy = Math.min(this.vy, 500); // Terminal velocity
+
+                // Apply knockback
+                if (this.knockbackVx !== 0) {
+                    this.vx = this.knockbackVx;
+                    this.knockbackVx *= Math.exp(-3 * dt);
+                    if (Math.abs(this.knockbackVx) < 1) this.knockbackVx = 0;
+                }
+
+                // Collision detection (simplified)
+                this.x += this.vx * dt;
+                this.y += this.vy * dt;
+
+                // Ground detection
+                if (this.y >= canvas.height - 100) {
+                    this.y = canvas.height - 100;
+                    this.vy = 0;
+                    this.onGround = true;
+                    this.canDoubleJump = true;
+                    this.isWallSliding = false;
+                }
+
+                // Boundary detection
+                if (this.x < 0) this.x = 0;
+                if (this.x > canvas.width - this.width) this.x = canvas.width - this.width;
+
+                // Wall slide detection
+                if (!this.onGround && (this.x <= 10 || this.x >= canvas.width - 10 - this.width)) {
+                    this.isWallSliding = true;
+                    this.wallSlideDir = this.x <= 10 ? 1 : -1;
+                    this.vy = Math.min(this.vy, 100); // Slow fall
+                } else {
+                    this.isWallSliding = false;
+                }
+
+                // State machine
+                this.updateState();
+
+                // Animation
+                if (this.currentAnimation) {
+                    this.currentAnimation.update(dt);
+                }
+
+                // Stamina regeneration
+                if (this.state !== 'DASH' && this.state !== 'ATTACK') {
+                    this.stamina = Math.min(this.stamina + this.staminaRegenRate * dt, this.maxStamina);
+                }
+
+                // Combat cooldown
+                this.attackCooldown = Math.max(0, this.attackCooldown - dt);
+                this.invulnerabilityTime = Math.max(0, this.invulnerabilityTime - dt);
+            }
+
+            handleInput(dt) {
+                let moveDir = 0;
+                if (input.isPressed('a') || input.isPressed('arrowleft')) moveDir -= 1;
+                if (input.isPressed('d') || input.isPressed('arrowright')) moveDir += 1;
+
+                if (moveDir !== 0) {
+                    this.facingRight = moveDir > 0;
+                    this.vx = moveDir * this.speed;
+                } else {
+                    this.vx *= 0.85; // Friction
+                }
+
+                // Jump
+                if (input.wasPressed(' ') || input.wasPressed('w') || input.wasPressed('arrowup')) {
+                    if (this.onGround) {
+                        this.vy = -350;
+                        this.onGround = false;
+                        audioEngine.jump();
+                    } else if (this.canDoubleJump) {
+                        this.vy = -320;
+                        this.canDoubleJump = false;
+                        audioEngine.jump();
+                    } else if (this.isWallSliding) {
+                        this.vy = -350;
+                        this.vx = this.wallSlideDir * 200;
+                        this.canDoubleJump = true;
+                        this.isWallSliding = false;
+                        audioEngine.jump();
+                    }
+                }
+
+                // Dash
+                if (input.wasPressed('shift')) {
+                    if (this.stamina >= 20) {
+                        this.state = 'DASH';
+                        this.vx = this.facingRight ? 400 : -400;
+                        this.vy = 0;
+                        this.stamina -= 20;
+                        this.currentAnimation = this.animations.dash;
+                        this.currentAnimation.reset();
+                        audioEngine.dash();
+                    }
+                }
+
+                // Attack
+                if (input.isPressed('j') || input.mouse.down) {
+                    if (this.state === 'IDLE' || this.state === 'WALK') {
+                        if (this.attackCooldown <= 0) {
+                            this.state = 'ATTACK';
+                            this.currentAnimation = this.animations.attack;
+                            this.currentAnimation.reset();
+                            this.attackCooldown = 0.6;
+                            this.vx = 0;
+                            this.createAttackHitbox();
+                            audioEngine.sword();
+                        }
+                    }
+                }
+
+                // Heavy Attack
+                if (input.wasPressed('k')) {
+                    if (this.stamina >= 30) {
+                        this.state = 'HEAVY_ATTACK';
+                        this.currentAnimation = this.animations.heavyAttack;
+                        this.currentAnimation.reset();
+                        this.attackCooldown = 0.8;
+                        this.stamina -= 30;
+                        this.vx = 0;
+                        this.createAttackHitbox(true);
+                        audioEngine.sword();
+                    }
+                }
+
+                // Charged Attack
+                if (input.isPressed('l')) {
+                    if (this.stamina >= 50) {
+                        this.state = 'CHARGED_ATTACK';
+                        this.currentAnimation = this.animations.chargedAttack;
+                        this.currentAnimation.reset();
+                        this.attackCooldown = 1;
+                        this.stamina -= 50;
+                        this.vx = 0;
+                        this.createAttackHitbox(true, true);
+                        audioEngine.sword();
+                    }
+                }
+
+                // Perfect Dodge
+                if (input.wasPressed('z')) {
+                    if (this.stamina >= 15) {
+                        this.invulnerabilityTime = 0.3;
+                        this.stamina -= 15;
+                        this.vx = (this.facingRight ? -200 : 200);
+                        this.vy = -100;
+                    }
+                }
+            }
+
+            updateState() {
+                if (this.state === 'DASH') {
+                    if (this.currentAnimation.isFinished()) {
+                        this.state = 'IDLE';
+                        this.vx = 0;
+                    }
+                } else if (this.state === 'ATTACK' || this.state === 'HEAVY_ATTACK' || this.state === 'CHARGED_ATTACK') {
+                    if (this.currentAnimation.isFinished()) {
+                        this.state = 'IDLE';
+                    }
+                } else if (this.onGround) {
+                    if (this.vx === 0) {
+                        this.state = 'IDLE';
+                        this.currentAnimation = this.animations.idle;
+                    } else if (Math.abs(this.vx) < this.speed * 0.7) {
+                        this.state = 'WALK';
+                        this.currentAnimation = this.animations.walk;
+                    } else {
+                        this.state = 'RUN';
+                        this.currentAnimation = this.animations.run;
+                    }
+                } else {
+                    if (this.isWallSliding) {
+                        this.state = 'WALL_SLIDE';
+                        this.currentAnimation = this.animations.wallSlide;
+                    } else if (this.vy > 0) {
+                        this.state = 'FALL';
+                        this.currentAnimation = this.animations.fall;
+                    } else {
+                        this.state = 'JUMP';
+                        this.currentAnimation = this.animations.jump;
+                    }
+                }
+            }
+
+            createAttackHitbox(isHeavy = false, isCharged = false) {
+                const range = isCharged ? 50 : isHeavy ? 35 : 25;
+                const damage = isCharged ? 40 : isHeavy ? 25 : 15;
+
+                this.attackHitbox = {
+                    x: this.x + (this.facingRight ? this.width : -range),
+                    y: this.y + this.height / 2,
+                    width: range,
+                    height: 20,
+                    damage: damage,
+                    knockback: isCharged ? 300 : isHeavy ? 200 : 150,
+                    active: true
+                };
+            }
+
+            takeDamage(damage, knockbackX) {
+                if (this.invulnerabilityTime > 0) return;
+
+                this.health -= Math.max(1, damage - this.defense);
+                this.knockbackVx = knockbackX;
+                this.invulnerabilityTime = 0.3;
+
+                particleSystem.emit(this.x + this.width / 2, this.y + this.height / 2, 8, 0, -50, 0.5, 3, '#FF4444');
+            }
+
+            draw(ctx, cameraX, cameraY) {
+                const screenX = this.x - cameraX;
+                const screenY = this.y - cameraY;
+
+                // Draw invulnerability flash
+                if (this.invulnerabilityTime > 0 && Math.sin(this.invulnerabilityTime * 20) > 0) {
+                    ctx.globalAlpha = 0.5;
+                }
+
+                SpriteRenderer.drawCharacter(ctx, screenX + this.width / 2, screenY + this.height / 2, this.animationFrame, this.facingRight, 1);
+
+                ctx.globalAlpha = 1;
+
+                // Draw attack hitbox (debug)
+                if (this.attackHitbox && this.attackHitbox.active) {
+                    ctx.strokeStyle = 'rgba(255, 100, 100, 0.5)';
+                    ctx.lineWidth = 2;
+                    ctx.strokeRect(
+                        this.attackHitbox.x - cameraX,
+                        this.attackHitbox.y - cameraY,
+                        this.attackHitbox.width,
+                        this.attackHitbox.height
+                    );
+                }
+            }
+        }
+
+        // ════════════════════════════════════════════════════════════════════════════
+        // [8] ENEMY ENTITY
+        // ════════════════════════════════════════════════════════════════════════════
+
+        class Enemy {
+            constructor(x, y, type = 'MOSS_SPRITE') {
+                this.x = x;
+                this.y = y;
+                this.type = type;
+                this.width = 20;
+                this.height = 20;
+                this.vx = 0;
+                this.vy = 0;
+                this.facingRight = true;
+
+                // Stats by type
+                const stats = {
+                    MOSS_SPRITE: { health: 20, damage: 5, speed: 60, awareness: 150 },
+                    CRYSTAL_GUARDIAN: { health: 40, damage: 10, speed: 80, awareness: 180 },
+                    SHADOW_BAT: { health: 15, damage: 8, speed: 150, awareness: 200 }
+                };
+
+                const stat = stats[type] || stats.MOSS_SPRITE;
+                this.health = stat.health;
+                this.maxHealth = stat.health;
+                this.damage = stat.damage;
+                this.speed = stat.speed;
+                this.awareness = stat.awareness;
+
+                // AI
+                this.state = 'PATROL';
+                this.target = null;
+                this.patrolDir = Math.random() > 0.5 ? 1 : -1;
+                this.stateTimer = Math.random() * 3;
+                this.invulnerabilityTime = 0;
+
+                // Animation
+                this.animationFrame = 0;
+            }
+
+            update(dt, player) {
+                // Distance to player
+                const dx = player.x - this.x;
+                const dy = player.y - this.y;
+                const distance = Math.sqrt(dx * dx + dy * dy);
+
+                // AI state machine
+                if (distance < this.awareness) {
+                    this.state = 'CHASE';
+                    this.target = player;
+                } else {
+                    this.state = 'PATROL';
+                    this.target = null;
+                }
+
+                if (this.state === 'PATROL') {
+                    this.vx = this.patrolDir * this.speed;
+                    this.stateTimer -= dt;
+                    if (this.stateTimer <= 0) {
+                        this.patrolDir *= -1;
+                        this.stateTimer = Math.random() * 4 + 2;
+                    }
+                } else if (this.state === 'CHASE' && this.target) {
+                    this.vx = Math.sign(this.target.x - this.x) * this.speed;
+                    this.facingRight = this.vx > 0;
+
+                    // Attack if in range
+                    if (distance < 30 && Math.random() < 0.02) {
+                        this.attack(player);
+                    }
+                }
+
+                // Physics
+                this.vy += GRAVITY * dt;
+                this.x += this.vx * dt;
+                this.y += this.vy * dt;
+
+                // Collision detection
+                if (this.y >= canvas.height - 100) {
+                    this.y = canvas.height - 100;
+                    this.vy = 0;
+                }
+
+                if (this.x < 0) {
+                    this.patrolDir = 1;
+                    this.x = 0;
+                }
+                if (this.x > canvas.width - this.width) {
+                    this.patrolDir = -1;
+                    this.x = canvas.width - this.width;
+                }
+
+                this.animationFrame = (this.animationFrame + dt * 10) % 6;
+                this.invulnerabilityTime = Math.max(0, this.invulnerabilityTime - dt);
+            }
+
+            attack(player) {
+                const knockbackDir = Math.sign(player.x - this.x) || 1;
+                player.takeDamage(this.damage, knockbackDir * 200);
+            }
+
+            takeDamage(damage) {
+                if (this.invulnerabilityTime > 0) return false;
+
+                this.health -= damage;
+                this.invulnerabilityTime = 0.2;
+                this.stateTimer = 0;
+
+                particleSystem.emit(this.x + this.width / 2, this.y + this.height / 2, 5, 0, -50, 0.3, 2, '#FFD700');
+
+                return this.health <= 0;
+            }
+
+            draw(ctx, cameraX, cameraY) {
+                const screenX = this.x - cameraX;
+                const screenY = this.y - cameraY;
+
+                if (screenX < -50 || screenX > canvas.width + 50 || 
+                    screenY < -50 || screenY > canvas.height + 50) return;
+
+                // Invulnerability flash
+                if (this.invulnerabilityTime > 0 && Math.sin(this.invulnerabilityTime * 20) > 0) {
+                    ctx.globalAlpha = 0.3;
+                }
+
+                SpriteRenderer.drawEnemy(ctx, screenX + this.width / 2, screenY + this.height / 2, this.type, this.animationFrame, this.facingRight, 1);
+
+                ctx.globalAlpha = 1;
+
+                // Health bar (if damaged)
+                if (this.health < this.maxHealth) {
+                    ctx.fillStyle = '#333333';
+                    ctx.fillRect(screenX, screenY - 8, this.width, 4);
+                    ctx.fillStyle = '#FF4444';
+                    ctx.fillRect(screenX, screenY - 8, (this.health / this.maxHealth) * this.width, 4);
+                }
+            }
+        }
+
+        // ════════════════════════════════════════════════════════════════════════════
+        // [9] CAMERA SYSTEM
+        // ════════════════════════════════════════════════════════════════════════════
+
+        class Camera {
+            constructor() {
+                this.x = 0;
+                this.y = 0;
+                this.targetX = 0;
+                this.targetY = 0;
+                this.smoothing = 0.1;
+            }
+
+            follow(character) {
+                this.targetX = character.x + character.width / 2 - canvas.width / 2;
+                this.targetY = character.y + character.height / 2 - canvas.height / 2;
+            }
+
+            update(dt) {
+                this.x += (this.targetX - this.x) * this.smoothing;
+                this.y += (this.targetY - this.y) * this.smoothing;
+
+                // Clamp to world bounds
+                this.x = Math.max(0, this.x);
+                this.y = Math.max(0, this.y);
+            }
+        }
+
+        const camera = new Camera();
+
+        // ════════════════════════════════════════════════════════════════════════════
+        // [10] GAME MANAGER
+        // ════════════════════════════════════════════════════════════════════════════
+
+        class Game {
+            constructor() {
+                this.player = new Character(canvas.width / 2, 300);
+                this.enemies = [
+                    new Enemy(200, 300, 'MOSS_SPRITE'),
+                    new Enemy(500, 350, 'MOSS_SPRITE'),
+                    new Enemy(300, 200, 'CRYSTAL_GUARDIAN'),
+                    new Enemy(600, 250, 'SHADOW_BAT')
+                ];
+                this.platforms = [];
+                this.state = 'PLAYING';
+            }
+
+            update(dt) {
+                if (this.state !== 'PLAYING') return;
+
+                // Update player
+                this.player.update(dt, {});
+
+                // Update enemies
+                this.enemies = this.enemies.filter(enemy => {
+                    enemy.update(dt, this.player);
+
+                    // Check player attack collision
+                    if (this.player.attackHitbox && this.player.attackHitbox.active) {
+                        const hit = this.checkCollision(
+                            this.player.attackHitbox,
+                            { x: enemy.x, y: enemy.y, width: enemy.width, height: enemy.height }
+                        );
+
+                        if (hit && !enemy.justHit) {
+                            const knockbackDir = this.player.facingRight ? 1 : -1;
+                            enemy.takeDamage(this.player.attack + 5);
+                            enemy.knockbackVx = knockbackDir * this.player.attackHitbox.knockback;
+                            enemy.justHit = true;
+                        }
+                    }
+
+                    return enemy.health > 0;
+                });
+
+                // Update camera
+                camera.follow(this.player);
+                camera.update(dt);
+
+                // Update particles
+                particleSystem.update(dt);
+
+                // Check player death
+                if (this.player.health <= 0) {
+                    this.state = 'GAME_OVER';
+                }
+            }
+
+            checkCollision(rect1, rect2) {
+                return rect1.x < rect2.x + rect2.width &&
+                       rect1.x + rect1.width > rect2.x &&
+                       rect1.y < rect2.y + rect2.height &&
+                       rect1.y + rect1.height > rect2.y;
+            }
+
+            draw(ctx) {
+                // Draw background
+                ctx.fillStyle = '#1A1A2E';
+                ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+                // Draw environment
+                const groundY = canvas.height - 100;
+                ctx.fillStyle = '#3A3A4A';
+                ctx.fillRect(-camera.x, groundY - camera.y, canvas.width * 2, 100);
+
+                // Draw platforms (example)
+                SpriteRenderer.drawEnvironment(ctx, 100 - camera.x, groundY - 60 - camera.y, 'PLATFORM');
+                SpriteRenderer.drawEnvironment(ctx, 300 - camera.x, groundY - 100 - camera.y, 'PLATFORM');
+
+                // Draw parallax background
+                ctx.fillStyle = '#0F0F1E';
+                ctx.fillRect(0, 0, canvas.width, groundY);
+
+                // Draw caves/stalactites (simple)
+                ctx.strokeStyle = '#5A5A6A';
+                ctx.lineWidth = 2;
+                for (let i = 0; i < 5; i++) {
+                    const x = i * 200 - camera.x;
+                    ctx.beginPath();
+                    ctx.moveTo(x, 0);
+                    ctx.lineTo(x + 20, 80);
+                    ctx.stroke();
+                }
+
+                // Draw enemies
+                this.enemies.forEach(enemy => enemy.draw(ctx, camera.x, camera.y));
+
+                // Draw player
+                this.player.draw(ctx, camera.x, camera.y);
+
+                // Draw particles
+                particleSystem.draw(ctx, camera.x, camera.y);
+
+                // Draw UI
+                SpriteRenderer.drawUI(ctx, this.player);
+
+                // Draw game over
+                if (this.state === 'GAME_OVER') {
+                    ctx.fillStyle = 'rgba(0, 0, 0, 0.7)';
+                    ctx.fillRect(0, 0, canvas.width, canvas.height);
+                    ctx.fillStyle = '#FFFFFF';
+                    ctx.font = 'bold 48px Arial';
+                    ctx.textAlign = 'center';
+                    ctx.fillText('GAME OVER', canvas.width / 2, canvas.height / 2 - 30);
+                    ctx.font = '24px Arial';
+                    ctx.fillText('Press R to Restart', canvas.width / 2, canvas.height / 2 + 30);
+                }
+            }
+        }
+
+        const game = new Game();
+
+        // ════════════════════════════════════════════════════════════════════════════
+        // [11] MAIN MENU SYSTEM
+        // ════════════════════════════════════════════════════════════════════════════
+
+        class MainMenu {
+            constructor() {
+                this.menuItems = [
+                    { label: 'NEW GAME', action: 'newGame' },
+                    { label: 'CONTINUE', action: 'continue' },
+                    { label: 'LOAD GAME', action: 'loadGame' },
+                    { label: 'SETTINGS', action: 'settings' },
+                    { label: 'CREDITS', action: 'credits' },
+                    { label: 'QUIT', action: 'quit' }
+                ];
+                this.selectedIndex = 0;
+                this.animationTime = 0;
+
+                // Parallax effect
+                this.caveOffset = 0;
+                this.particleSystem = new ParticleSystem();
+            }
+
+            update(dt) {
+                // Menu navigation
+                if (input.wasPressed('arrowup') || input.wasPressed('w')) {
+                    this.selectedIndex = (this.selectedIndex - 1 + this.menuItems.length) % this.menuItems.length;
+                    audioEngine.menuHover();
+                }
+                if (input.wasPressed('arrowdown') || input.wasPressed('s')) {
+                    this.selectedIndex = (this.selectedIndex + 1) % this.menuItems.length;
+                    audioEngine.menuHover();
+                }
+
+                // Menu selection
+                if (input.wasPressed('enter') || input.wasPressed(' ')) {
+                    const action = this.menuItems[this.selectedIndex].action;
+                    audioEngine.menuSelect();
+                    return action;
+                }
+
+                // Animation
+                this.animationTime += dt;
+                this.caveOffset += Math.sin(this.animationTime * 0.5) * 0.1;
+
+                // Emit ambient particles
+                if (Math.random() < 0.05) {
+                    this.particleSystem.emit(
+                        Math.random() * canvas.width,
+                        Math.random() * canvas.height,
+                        1,
+                        0,
+                        Math.random() * 20 - 10,
+                        3,
+                        1,
+                        'rgba(100, 150, 200, 0.2)'
+                    );
+                }
+
+                this.particleSystem.update(dt);
+                return null;
+            }
+
+            draw(ctx) {
+                // Background
+                ctx.fillStyle = '#0F0F1E';
+                ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+                // Parallax cave background
+                ctx.fillStyle = '#1A1A2E';
+                ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+                // Draw stalactites
+                ctx.strokeStyle = '#4A4A5A';
+                ctx.lineWidth = 3;
+                for (let i = 0; i < 8; i++) {
+                    const x = (i * 100 + this.caveOffset * 50) % canvas.width;
+                    ctx.beginPath();
+                    ctx.moveTo(x, 0);
+                    ctx.lineTo(x + 15, 120);
+                    ctx.stroke();
+                }
+
+                // Draw particles
+                this.particleSystem.draw(ctx, 0, 0);
+
+                // Draw title
+                ctx.fillStyle = '#4CB8FF';
+                ctx.font = 'bold 72px serif';
+                ctx.textAlign = 'center';
+                ctx.shadowColor = 'rgba(100, 180, 255, 0.8)';
+                ctx.shadowBlur = 20;
+                ctx.fillText('EVERDEEP', canvas.width / 2, 100);
+                ctx.shadowColor = 'transparent';
+
+                // Draw menu items
+                const menuStartY = 250;
+                const itemHeight = 60;
+
+                this.menuItems.forEach((item, index) => {
+                    const y = menuStartY + index * itemHeight;
+                    const isSelected = index === this.selectedIndex;
+
+                    // Selection highlight
+                    if (isSelected) {
+                        ctx.fillStyle = 'rgba(100, 150, 200, 0.2)';
+                        ctx.fillRect(canvas.width / 2 - 150, y - 25, 300, 50);
+
+                        // Animated border
+                        ctx.strokeStyle = '#6BA3FF';
+                        ctx.lineWidth = 2;
+                        const pulse = Math.sin(this.animationTime * 3);
+                        ctx.strokeRect(
+                            canvas.width / 2 - 150 - pulse * 5,
+                            y - 25 - pulse * 5,
+                            300 + pulse * 10,
+                            50 + pulse * 10
+                        );
+                    }
+
+                    ctx.fillStyle = isSelected ? '#FFFFFF' : '#9DB4D4';
+                    ctx.font = isSelected ? 'bold 24px Arial' : '20px Arial';
+                    ctx.textAlign = 'center';
+                    ctx.fillText(item.label, canvas.width / 2, y + 5);
+                });
+
+                // Draw controls hint
+                ctx.fillStyle = '#6BA3FF';
+                ctx.font = '14px Arial';
+                ctx.textAlign = 'center';
+                ctx.fillText('↑↓ to navigate | ENTER to select', canvas.width / 2, canvas.height - 40);
+            }
+        }
+
+        const mainMenu = new MainMenu();
+
+        // ════════════════════════════════════════════════════════════════════════════
+        // [12] SPLASH SCREEN
+        // ════════════════════════════════════════════════════════════════════════════
+
+        class SplashScreen {
+            constructor() {
+                this.state = 'FADE_IN';
+                this.stateTime = 0;
+                this.alpha = 0;
+            }
+
+            update(dt) {
+                this.stateTime += dt;
+
+                switch (this.state) {
+                    case 'FADE_IN':
+                        this.alpha = Math.min(1, this.stateTime / 1.5);
+                        if (this.stateTime > 1.5) {
+                            this.state = 'HOLD';
+                            this.stateTime = 0;
+                        }
+                        break;
+
+                    case 'HOLD':
+                        if (this.stateTime > 2 || input.isPressed(' ') || input.mouse.down) {
+                            this.state = 'FADE_OUT';
+                            this.stateTime = 0;
+                        }
+                        break;
+
+                    case 'FADE_OUT':
+                        this.alpha = Math.max(0, 1 - this.stateTime / 1);
+                        if (this.stateTime > 1) {
+                            return 'COMPLETE';
+                        }
+                        break;
+                }
+
+                return null;
+            }
+
+            draw(ctx) {
+                ctx.fillStyle = '#000000';
+                ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+                ctx.globalAlpha = this.alpha;
+                ctx.fillStyle = '#8B7D9E';
+                ctx.font = 'bold 48px serif';
+                ctx.textAlign = 'center';
+                ctx.fillText('ABSOLUTE STUDIOS', canvas.width / 2, canvas.height / 2 - 30);
+
+                ctx.fillStyle = '#4CB8FF';
+                ctx.font = 'bold 36px serif';
+                ctx.fillText('EVERDEEP', canvas.width / 2, canvas.height / 2 + 40);
+
+                ctx.globalAlpha = 1;
+            }
+        }
+
+        const splash = new SplashScreen();
+
+        // ════════════════════════════════════════════════════════════════════════════
+        // [13] MAIN GAME LOOP
+        // ════════════════════════════════════════════════════════════════════════════
+
+        function gameLoop(currentTime) {
+            deltaTime = Math.min((currentTime - lastFrameTime) / 1000, FRAME_TIME * 2);
+            lastFrameTime = currentTime;
+
+            // Update game state
+            if (gameState === 'SPLASH') {
+                const result = splash.update(deltaTime);
+                if (result === 'COMPLETE') {
+                    gameState = 'MENU';
+                }
+            } else if (gameState === 'MENU') {
+                const action = mainMenu.update(deltaTime);
+                if (action === 'newGame') {
+                    gameState = 'PLAYING';
+                    game.state = 'PLAYING';
+                }
+            } else if (gameState === 'PLAYING') {
+                game.update(deltaTime);
+
+                // Restart on Game Over
+                if (game.state === 'GAME_OVER' && input.wasPressed('r')) {
+                    gameState = 'MENU';
+                    game.state = 'PLAYING';
+                    game.player = new Character(canvas.width / 2, 300);
+                }
+            }
+
+            // Render
+            ctx.fillStyle = '#000000';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+            if (gameState === 'SPLASH') {
+                splash.draw(ctx);
+            } else if (gameState === 'MENU') {
+                mainMenu.draw(ctx);
+            } else if (gameState === 'PLAYING') {
+                game.draw(ctx);
+            }
+
+            requestAnimationFrame(gameLoop);
+        }
+
+        // ════════════════════════════════════════════════════════════════════════════
+        // [14] START GAME LOOP
+        // ════════════════════════════════════════════════════════════════════════════
+
+        requestAnimationFrame(gameLoop);
+
+    </script>
+</body>
+</html>
